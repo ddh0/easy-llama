@@ -6,14 +6,14 @@
 # -------------------------------------------------------------------------------------------------
 #
 # llama.cpp commit OID
-_TARGET_LLAMACPP_COMMIT = "e95426f16982054c379ca7bdc8186996dd22f0fe"
+_TARGET_LLAMACPP_COMMIT = "986cb96a8dd01c2242f200d049fe7fd4445fd723"
 #
 # git timestamp of the above commit
-_TARGET_LLAMACPP_TIME   = "Sun Nov 8 00:20:58 2026 +0800"
+_TARGET_LLAMACPP_TIME   = "Fri Dec 5 22:27:44 2026 +0100"
 #
 # -------------------------------------------------------------------------------------------------
 
-f"""
+__doc__ = f"""
 This file provides the low-level Python interface to LLAMA_API ("libllama"), which is originally defined
 in `llama.cpp/include/llama.h`.
 
@@ -53,6 +53,9 @@ NULLPTR = ctypes.c_void_p(NULL)
 
 C_FALSE = ctypes.c_int8(0)
 C_TRUE = ctypes.c_int8(1)
+
+class c_functype:
+    """Type hint representing a `ctypes._CFunctionType` object"""
 
 MAX_TOKEN_LENGTH = 1024 # update this if you find a token that is > 1024 bytes
 """The maximum supported length of a single token's text, in bytes"""
@@ -458,6 +461,14 @@ class LlamaContextType(IntEnum):
     LLAMA_CONTEXT_TYPE_DEFAULT = 0
     LLAMA_CONTEXT_TYPE_MTP     = 1
 
+# the head on the block of a DFlash draft model
+class LlamaDflashVariant(IntEnum):
+    LLAMA_DFLASH_VARIANT_NONE     = -1 # not a DFlash draft model
+    LLAMA_DFLASH_VARIANT_DFLASH   = 0
+    LLAMA_DFLASH_VARIANT_DFLASH2  = 1
+    LLAMA_DFLASH_VARIANT_DSPARK   = 2
+    LLAMA_DFLASH_VARIANT_LILICORR = 3
+
 class LlamaModelMetaKey(IntEnum):
     LLAMA_MODEL_META_KEY_SAMPLING_SEQUENCE         = 0
     LLAMA_MODEL_META_KEY_SAMPLING_TOP_K            = 1
@@ -727,7 +738,6 @@ class llama_context_params(ctypes.Structure):
         ("yarn_beta_fast",   ctypes.c_float ), # YaRN low correction dim
         ("yarn_beta_slow",   ctypes.c_float ), # YaRN high correction dim
         ("yarn_orig_ctx",    ctypes.c_uint32), # YaRN original context size
-        ("defrag_thold",     ctypes.c_float ), # [DEPRECATED] defragment the KV cache if holes/size > thold, <= 0 disabled (default)
 
         ("cb_eval",           eval_callback_functype), # callback for eval
         ("cb_eval_user_data", ctypes.c_void_p       ), # user data for eval callback
@@ -800,7 +810,16 @@ class llama_model_quantize_params(ctypes.Structure):
         ("kv_overrides",           llama_model_kv_override_p      ), # pointer to kv overrides
         ("tt_overrides",           llama_model_tensor_override_p  ), # pointer to tensor overrides
         ("prune_layers",           ctypes.POINTER(ctypes.c_int32) ), # pointer to layer indices to prune
-        ("max_buf_size",           ctypes.c_size_t                )  # max bytes of tensor rows kept in memory at once, 0 = default (8 GiB)
+        ("max_buf_size",           ctypes.c_size_t                ), # max bytes of tensor rows kept in memory at once, 0 = default (8 GiB)
+        ("activations",            llama_model_imatrix_data_p     ), # pointer to activations data
+        ("statistics",             llama_model_imatrix_data_p     ), # pointer to statistics data
+        ("stats_schema",           ctypes.POINTER(ctypes.c_char_p)), # pointer to statistics schema names
+        ("target_bpw",             ctypes.c_float                 ), # target bits per weight (bpw)
+        ("target_size",            ctypes.c_int64                 ), # target file size in bytes
+        ("state_file",             ctypes.c_char_p                ), # pointer to bpw state file
+        ("target_exclude",         ctypes.POINTER(ctypes.c_int)   ), # pointer to excluded GGML_TYPEs (GGMLType)
+        ("abort_callback",         abort_callback_functype        ), # callback to abort quantization
+        ("abort_callback_data",    ctypes.c_void_p                )  # pointer to user data for abort_callback
     ]
 
 llama_model_quantize_params_p = ctypes.POINTER(llama_model_quantize_params)
@@ -1347,6 +1366,38 @@ def llama_model_meta_val_str_by_index(
     libllama.llama_model_meta_val_str_by_index.restype = ctypes.c_int32
     return libllama.llama_model_meta_val_str_by_index(model, i, buf, buf_size)
 
+def llama_model_meta_arr_n(
+    model: ptr[llama_model],
+    key: str
+) -> int:
+    """Get the number of elements in a GGUF metadata array of strings, or -1 if there is
+    no such array.
+
+    Currently only these keys are supported:
+      - `tokenizer.tts_dicts`
+      - `tokenizer.tts_dict.*`"""
+    libllama.llama_model_meta_arr_n.argtypes = [llama_model_p, ctypes.c_char_p]
+    libllama.llama_model_meta_arr_n.restype = ctypes.c_int32
+    return libllama.llama_model_meta_arr_n(model, key.encode('utf-8'))
+
+def llama_model_meta_arr_str(
+    model: ptr[llama_model],
+    key: str,
+    i: int
+) -> Optional[str]:
+    """Get element `i` of a GGUF metadata array of strings. The string is owned by the
+    model; returns None if not found.
+
+    Currently only these keys are supported:
+      - `tokenizer.tts_dicts`
+      - `tokenizer.tts_dict.*`"""
+    libllama.llama_model_meta_arr_str.argtypes = [
+        llama_model_p, ctypes.c_char_p, ctypes.c_int32
+    ]
+    libllama.llama_model_meta_arr_str.restype = ctypes.c_char_p
+    c_str = libllama.llama_model_meta_arr_str(model, key.encode('utf-8'), i)
+    return _cstr(c_str) if c_str else None
+
 def llama_model_desc(
     model: ptr[llama_model],
     buf: ctypes.Array, # created via ctypes.create_string_buffer()
@@ -1442,6 +1493,37 @@ def llama_model_quantize(
         fname_out.encode('utf-8'),
         ctypes.byref(params)
     )
+
+#
+# NextN / speculative draft model queries
+#
+
+def llama_model_dflash_variant(model: ptr[llama_model]) -> int:
+    """Get the DFlash variant the model loader picked from the head of the draft.
+    See `LlamaDflashVariant`."""
+    libllama.llama_model_dflash_variant.argtypes = [llama_model_p]
+    libllama.llama_model_dflash_variant.restype = ctypes.c_int
+    return libllama.llama_model_dflash_variant(model)
+
+def llama_model_dflash_selector_top_k(model: ptr[llama_model]) -> int:
+    """DFlash2 selector: number of candidate tokens the draft keeps per block position
+    from its logits (the packed lattice also holds the top_k x top_k pairwise transition
+    scores); 0 if the model has no selector head."""
+    libllama.llama_model_dflash_selector_top_k.argtypes = [llama_model_p]
+    libllama.llama_model_dflash_selector_top_k.restype = ctypes.c_int32
+    return libllama.llama_model_dflash_selector_top_k(model)
+
+def llama_model_target_layer_ids(model: ptr[llama_model]) -> Optional[ptr[ctypes.c_int32]]:
+    """Get a pointer to the target-model layer indices. Returns None if not available."""
+    libllama.llama_model_target_layer_ids.argtypes = [llama_model_p]
+    libllama.llama_model_target_layer_ids.restype = ctypes.POINTER(ctypes.c_int32)
+    return libllama.llama_model_target_layer_ids(model)
+
+def llama_model_target_layer_ids_n(model: ptr[llama_model]) -> int:
+    """Get the number of extracted layers from the target model."""
+    libllama.llama_model_target_layer_ids_n.argtypes = [llama_model_p]
+    libllama.llama_model_target_layer_ids_n.restype = ctypes.c_uint32
+    return libllama.llama_model_target_layer_ids_n(model)
 
 #
 # llama_adapter_*
@@ -1900,6 +1982,9 @@ def llama_state_seq_set_data_ext(
 def llama_batch_init(n_tokens: int, embd: int, n_seq_max: int) -> llama_batch:
     """Allocate a batch of tokens on the heap that can hold a maximum of n_tokens.
 
+    NOTE: deprecated upstream in favor of `llama_batch_ext_init()`; the symbol is still
+    exported.
+
     Each token can be assigned up to n_seq_max sequence ids. The batch has to be freed with
     `llama_batch_free()`. If `embd` != 0, `llama_batch.embd` will be allocated with size of
     `n_tokens * embd * sizeof(float)`. Otherwise, `llama_batch.token` will be allocated to store
@@ -1922,6 +2007,9 @@ def llama_batch_free(batch: llama_batch) -> None:
 def llama_encode(ctx: ptr[llama_context], batch: llama_batch) -> int:
     """Process a batch of tokens.
 
+    NOTE: deprecated upstream in favor of `llama_process()` with
+    `LLAMA_PROCESS_TYPE_ENCODE`; the symbol is still exported.
+
     In contrast to `llama_decode()` - this call does not use KV cache.
     For encoder-decoder contexts, processes the batch using the encoder.
     Can store the encoder output internally for later use by the decoder's cross-attention
@@ -1937,6 +2025,9 @@ def llama_encode(ctx: ptr[llama_context], batch: llama_batch) -> int:
 
 def llama_decode(ctx: ptr[llama_context], batch: llama_batch) -> int:
     """Process a batch of tokens.
+
+    NOTE: deprecated upstream in favor of `llama_process()` with
+    `LLAMA_PROCESS_TYPE_DECODE`; the symbol is still exported.
 
     Requires the context to have a memory.
     For encoder-decoder contexts, processes the batch using the decoder.
@@ -2077,6 +2168,36 @@ def llama_batch_ext_set_embd_state(
     libllama.llama_batch_ext_set_embd_state.restype = ctypes.c_bool
     return libllama.llama_batch_ext_set_embd_state(batch, idx, embd)
 
+def llama_batch_ext_add_embd_row(
+    batch: ptr[llama_batch_ext],
+    seq_id: llama_seq_id,
+    row: int
+) -> int:
+    """Add an entry whose embedding is row `row` of the layer input device buffer of
+    ctx_other. All entries of the batch must be of this kind. Positions are set with
+    `llama_batch_ext_set_pos()`, n_pos_per_embd of them.
+
+    Returns the batch index (>= 0), or the `llama_batch_ext_add()` error codes."""
+    libllama.llama_batch_ext_add_embd_row.argtypes = [
+        llama_batch_ext_p, llama_seq_id, ctypes.c_int32
+    ]
+    libllama.llama_batch_ext_add_embd_row.restype = ctypes.c_int32
+    return libllama.llama_batch_ext_add_embd_row(batch, seq_id, row)
+
+def llama_batch_ext_set_embd_state_row(
+    batch: ptr[llama_batch_ext],
+    idx: int,
+    row: int
+) -> bool:
+    """Set the "state" of entry `idx` to row `row` of the h_nextn device buffer of the
+    context set with `llama_set_ctx_state_src()`. All entries of a batch have a state
+    row, or none."""
+    libllama.llama_batch_ext_set_embd_state_row.argtypes = [
+        llama_batch_ext_p, ctypes.c_int32, ctypes.c_int32
+    ]
+    libllama.llama_batch_ext_set_embd_state_row.restype = ctypes.c_bool
+    return libllama.llama_batch_ext_set_embd_state_row(batch, idx, row)
+
 def llama_batch_ext_set_output_embd(
     batch: ptr[llama_batch_ext],
     idx: int,
@@ -2183,7 +2304,7 @@ def llama_get_causal_attn(ctx: ptr[llama_context]) -> bool:
 
 def llama_set_abort_callback(
     ctx: ptr[llama_context],
-    abort_callback: ctypes._CFunctionType, # abort_callback_functype
+    abort_callback: c_functype, # abort_callback_functype
     abort_callback_data: ptr
 ) -> None:
     """Set an abort callback. If it returns True, execution of `llama_decode()` will be aborted.
@@ -2616,6 +2737,156 @@ def llama_chat_builtin_templates(output: ptr[ctypes.c_char_p], n: int) -> int:
 
 #
 # llama_sampler
+#
+
+#
+# NextN / speculative decoding
+#
+
+def llama_set_embeddings_nextn(
+    ctx: ptr[llama_context],
+    value: bool,
+    masked: bool
+) -> None:
+    """Set whether the context outputs nextn embeddings or not.
+
+    If `masked` is True, output the embeddings only for the tokens with
+    `llama_batch.logits != 0`. If False, output the embeddings for all tokens in the
+    batch regardless of the logits flag."""
+    libllama.llama_set_embeddings_nextn.argtypes = [
+        llama_context_p, ctypes.c_bool, ctypes.c_bool
+    ]
+    libllama.llama_set_embeddings_nextn.restype = None
+    libllama.llama_set_embeddings_nextn(ctx, value, masked)
+
+def llama_set_nextn_layer_offset(ctx: ptr[llama_context], offset: int) -> None:
+    """Select which appended NextN block the DECODER_MTP graph runs (offset past the
+    trunk: il = n_layer() + offset). Used by the speculative NextN driver to chain
+    multiple trained NextN heads. Default is 0 (first head)."""
+    libllama.llama_set_nextn_layer_offset.argtypes = [llama_context_p, ctypes.c_int32]
+    libllama.llama_set_nextn_layer_offset.restype = None
+    libllama.llama_set_nextn_layer_offset(ctx, offset)
+
+def llama_get_embeddings_nextn(ctx: ptr[llama_context]) -> ptr[ctypes.c_float]:
+    """Get all nextn embeddings, mirroring `llama_get_embeddings()`."""
+    libllama.llama_get_embeddings_nextn.argtypes = [llama_context_p]
+    libllama.llama_get_embeddings_nextn.restype = ctypes.POINTER(ctypes.c_float)
+    return libllama.llama_get_embeddings_nextn(ctx)
+
+def llama_get_embeddings_nextn_ith(
+    ctx: ptr[llama_context],
+    i: int
+) -> ptr[ctypes.c_float]:
+    """Get the nextn embeddings for the ith token, mirroring `llama_get_embeddings_ith()`."""
+    libllama.llama_get_embeddings_nextn_ith.argtypes = [llama_context_p, ctypes.c_int32]
+    libllama.llama_get_embeddings_nextn_ith.restype = ctypes.POINTER(ctypes.c_float)
+    return libllama.llama_get_embeddings_nextn_ith(ctx, i)
+
+def llama_set_embeddings_layer_inp(
+    ctx: ptr[llama_context],
+    lid: int,
+    value: bool
+) -> None:
+    """Set whether the context outputs the input embeddings of a specific layer."""
+    libllama.llama_set_embeddings_layer_inp.argtypes = [
+        llama_context_p, ctypes.c_uint32, ctypes.c_bool
+    ]
+    libllama.llama_set_embeddings_layer_inp.restype = None
+    libllama.llama_set_embeddings_layer_inp(ctx, lid, value)
+
+def llama_get_embeddings_layer_inp(
+    ctx: ptr[llama_context],
+    lid: int
+) -> ptr[ctypes.c_float]:
+    """Get the input embeddings of a specific layer, mirroring `llama_get_embeddings()`."""
+    libllama.llama_get_embeddings_layer_inp.argtypes = [llama_context_p, ctypes.c_uint32]
+    libllama.llama_get_embeddings_layer_inp.restype = ctypes.POINTER(ctypes.c_float)
+    return libllama.llama_get_embeddings_layer_inp(ctx, lid)
+
+def llama_set_embeddings_layer_inp_dev(
+    ctx: ptr[llama_context],
+    value: bool
+) -> None:
+    """Write the enabled layer inputs to a device buffer `[n_layer_inp*n_embd, n_batch]`
+    instead of host memory. Row r holds the token at batch index r, layers in ascending
+    layer id order."""
+    libllama.llama_set_embeddings_layer_inp_dev.argtypes = [llama_context_p, ctypes.c_bool]
+    libllama.llama_set_embeddings_layer_inp_dev.restype = None
+    libllama.llama_set_embeddings_layer_inp_dev(ctx, value)
+
+def llama_supports_embd_row(ctx: ptr[llama_context]) -> bool:
+    """Check whether decode accepts entries added with `llama_batch_ext_add_embd_row()`
+    (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device
+    buffer)."""
+    libllama.llama_supports_embd_row.argtypes = [llama_context_p]
+    libllama.llama_supports_embd_row.restype = ctypes.c_bool
+    return libllama.llama_supports_embd_row(ctx)
+
+def llama_set_embeddings_nextn_dev(ctx: ptr[llama_context], value: bool) -> bool:
+    """Write the unmasked h_nextn rows (see `llama_set_embeddings_nextn`) of each decode
+    to a device buffer `[n_embd_out, n_batch + n_seq_max]` instead of host memory:
+    row `r < n_batch` is the token at batch index r of the last decode, row
+    `n_batch + s` is free for the caller, e.g. for seq s (see
+    `llama_set_embeddings_nextn_rows()`).
+
+    Returns False if the buffer cannot be used; the rows are then extracted to host
+    memory."""
+    libllama.llama_set_embeddings_nextn_dev.argtypes = [llama_context_p, ctypes.c_bool]
+    libllama.llama_set_embeddings_nextn_dev.restype = ctypes.c_bool
+    return libllama.llama_set_embeddings_nextn_dev(ctx, value)
+
+def llama_get_embeddings_nextn_rows(
+    ctx: ptr[llama_context],
+    row0: int,
+    n_rows: int,
+    out: ptr[ctypes.c_float]
+) -> bool:
+    """Copy rows of the h_nextn device buffer to host memory, ordered after the last
+    decode and its readers."""
+    libllama.llama_get_embeddings_nextn_rows.argtypes = [
+        llama_context_p, ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(ctypes.c_float)
+    ]
+    libllama.llama_get_embeddings_nextn_rows.restype = ctypes.c_bool
+    return libllama.llama_get_embeddings_nextn_rows(ctx, row0, n_rows, out)
+
+def llama_set_embeddings_nextn_rows(
+    ctx: ptr[llama_context],
+    row0: int,
+    n_rows: int,
+    data: ptr[ctypes.c_float]
+) -> bool:
+    """Copy rows of host memory into the h_nextn device buffer, ordered after the last
+    decode and its readers."""
+    libllama.llama_set_embeddings_nextn_rows.argtypes = [
+        llama_context_p, ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(ctypes.c_float)
+    ]
+    libllama.llama_set_embeddings_nextn_rows.restype = ctypes.c_bool
+    return libllama.llama_set_embeddings_nextn_rows(ctx, row0, n_rows, data)
+
+def llama_set_ctx_state_src(
+    ctx: ptr[llama_context],
+    ctx_src: ptr[llama_context]
+) -> bool:
+    """Read the state rows of batches (see `llama_batch_ext_set_embd_state_row()`) from
+    the h_nextn device buffer of `ctx_src`.
+
+    Returns whether decode accepts batches with state rows."""
+    libllama.llama_set_ctx_state_src.argtypes = [llama_context_p, llama_context_p]
+    libllama.llama_set_ctx_state_src.restype = ctypes.c_bool
+    return libllama.llama_set_ctx_state_src(ctx, ctx_src)
+
+def llama_get_ctx_other(ctx: ptr[llama_context]) -> ptr[llama_context]:
+    """Get the paired context (`llama_context_params.ctx_other`), e.g. the target context
+    of a draft context. Returns None if not set."""
+    libllama.llama_get_ctx_other.argtypes = [llama_context_p]
+    libllama.llama_get_ctx_other.restype = llama_context_p
+    return libllama.llama_get_ctx_other(ctx)
+
+#
+# [EXPERIMENTAL] backend sampling
+#
+# NOTE: use only if the llama_context was created with at least one llama_sampler_seq_config
+#       (ref: `llama_context_params.samplers` and `llama_context_params.n_samplers`).
 #
 
 def llama_set_sampler(
@@ -3157,7 +3428,7 @@ def llama_print_system_info() -> str:
 #
 
 def llama_log_set(
-    log_callback: ctypes._CFunctionType,
+    log_callback: c_functype, # log_callback_functype
     user_data: ptr
 ) -> None:
     """Set a callback for all future logging events.

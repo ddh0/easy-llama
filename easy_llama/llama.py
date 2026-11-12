@@ -53,6 +53,12 @@ _SUPPORTED_KV_TYPES = [
 
 _DEFAULT_KV_TYPE = lib.GGMLType.GGML_TYPE_F16
 
+# flash attention modes which are compatible with a quantized V cache
+_FA_TYPES_WITH_QUANT_V = [
+    lib.LlamaFlashAttnType.LLAMA_FLASH_ATTN_TYPE_AUTO,
+    lib.LlamaFlashAttnType.LLAMA_FLASH_ATTN_TYPE_ENABLED
+]
+
 _cpu_count = None
 
 #
@@ -105,6 +111,153 @@ def _kv_type_to_str(t: int) -> str:
         return "Q4_0"
     else:
         return str(t) # integer as string
+
+def _flash_attn_type_to_str(t: Optional[int]) -> str:
+    """Human-readable name for a `LlamaFlashAttnType` value"""
+    # can't use match statement because we support Py3.9
+    if t is None:
+        return "UNSET"
+    elif t == lib.LlamaFlashAttnType.LLAMA_FLASH_ATTN_TYPE_AUTO:
+        return "AUTO"
+    elif t == lib.LlamaFlashAttnType.LLAMA_FLASH_ATTN_TYPE_DISABLED:
+        return "DISABLED"
+    elif t == lib.LlamaFlashAttnType.LLAMA_FLASH_ATTN_TYPE_ENABLED:
+        return "ENABLED"
+    else:
+        return str(t) # integer as string
+
+def _load_mode_to_str(m: Optional[int]) -> str:
+    """Human-readable name for a `LlamaLoadMode` value"""
+    # can't use match statement because we support Py3.9
+    if m is None:
+        return "UNSET"
+    elif m == lib.LlamaLoadMode.LLAMA_LOAD_MODE_AUTO:
+        return "AUTO"
+    elif m == lib.LlamaLoadMode.LLAMA_LOAD_MODE_NONE:
+        return "NONE"
+    elif m == lib.LlamaLoadMode.LLAMA_LOAD_MODE_MMAP:
+        return "MMAP"
+    elif m == lib.LlamaLoadMode.LLAMA_LOAD_MODE_MLOCK:
+        return "MLOCK"
+    elif m == lib.LlamaLoadMode.LLAMA_LOAD_MODE_MMAP_MLOCK:
+        return "MMAP_MLOCK"
+    elif m == lib.LlamaLoadMode.LLAMA_LOAD_MODE_DIRECT_IO:
+        return "DIRECT_IO"
+    else:
+        return str(m) # integer as string
+
+def _resolve_load_mode(
+    load_mode: Optional[int],
+    use_mmap:  Optional[bool],
+    use_mlock: Optional[bool]
+) -> Optional[int]:
+    """Translate the legacy `use_mmap`/`use_mlock` booleans into a `LlamaLoadMode`.
+
+    `llama_model_params` no longer has `use_mmap`/`use_mlock`; they were replaced by a single
+    `load_mode` enum. To avoid breaking existing callers, `Llama.__init__` still accepts the
+    old booleans and maps them here:
+
+        use_mmap=True,  use_mlock=True  -> LLAMA_LOAD_MODE_MMAP_MLOCK
+        use_mmap=True,  use_mlock=False -> LLAMA_LOAD_MODE_MMAP
+        use_mmap=False, use_mlock=True  -> LLAMA_LOAD_MODE_MLOCK
+        use_mmap=False, use_mlock=False -> LLAMA_LOAD_MODE_NONE
+
+    If `load_mode` is given explicitly it always wins, and the legacy booleans are ignored.
+    Returns None if nothing was specified, which means "leave the libllama default alone"
+    (the default is `LLAMA_LOAD_MODE_AUTO`)."""
+    if load_mode is not None:
+        if use_mmap is not None or use_mlock is not None:
+            log(
+                f'Llama: load_mode={load_mode} was given together with use_mmap/use_mlock; '
+                f'using load_mode and ignoring the legacy booleans', 2
+            )
+        return load_mode
+
+    if use_mmap is None and use_mlock is None:
+        return None # keep the libllama default (LLAMA_LOAD_MODE_AUTO)
+
+    _mmap  = bool(use_mmap)
+    _mlock = bool(use_mlock)
+
+    if _mmap and _mlock:
+        mode = lib.LlamaLoadMode.LLAMA_LOAD_MODE_MMAP_MLOCK
+    elif _mmap:
+        mode = lib.LlamaLoadMode.LLAMA_LOAD_MODE_MMAP
+    elif _mlock:
+        mode = lib.LlamaLoadMode.LLAMA_LOAD_MODE_MLOCK
+    else:
+        mode = lib.LlamaLoadMode.LLAMA_LOAD_MODE_NONE
+
+    log_debug(
+        f'legacy use_mmap={use_mmap!r} / use_mlock={use_mlock!r} mapped to '
+        f'load_mode={_load_mode_to_str(mode)}'
+    )
+    return mode
+
+def _resolve_flash_attn_type(
+    flash_attn_type: Optional[int],
+    flash_attn:      Optional[bool]
+) -> Optional[int]:
+    """Translate the legacy `flash_attn` boolean into a `LlamaFlashAttnType`.
+
+    `llama_context_params.flash_attn` (bool) became `flash_attn_type` (enum). If
+    `flash_attn_type` is given explicitly it wins. Otherwise:
+
+        flash_attn=True  -> LLAMA_FLASH_ATTN_TYPE_ENABLED
+        flash_attn=False -> LLAMA_FLASH_ATTN_TYPE_DISABLED
+        flash_attn=None  -> None (leave the libllama default, LLAMA_FLASH_ATTN_TYPE_AUTO)"""
+    if flash_attn_type is not None:
+        if flash_attn is not None:
+            log(
+                f'Llama: flash_attn_type={flash_attn_type} was given together with '
+                f'flash_attn; using flash_attn_type and ignoring the legacy boolean', 2
+            )
+        return flash_attn_type
+
+    if flash_attn is None:
+        return None # keep the libllama default (LLAMA_FLASH_ATTN_TYPE_AUTO)
+
+    mode = (
+        lib.LlamaFlashAttnType.LLAMA_FLASH_ATTN_TYPE_ENABLED if flash_attn else
+        lib.LlamaFlashAttnType.LLAMA_FLASH_ATTN_TYPE_DISABLED
+    )
+    log_debug(f'legacy flash_attn={flash_attn!r} mapped to {_flash_attn_type_to_str(mode)}')
+    return mode
+
+#
+# backend capability probes
+#
+# NOTE: these initialize the backend if it has not been initialized yet.
+
+def max_devices() -> int:
+    """Get the maximum number of devices supported by this libllama build."""
+    _maybe_init_backend()
+    return lib.llama_max_devices()
+
+def max_parallel_sequences() -> int:
+    """Get the maximum number of parallel sequences supported by the backend."""
+    _maybe_init_backend()
+    return lib.llama_max_parallel_sequences()
+
+def supports_mmap() -> bool:
+    """Check if mmap is supported by this libllama build."""
+    _maybe_init_backend()
+    return lib.llama_supports_mmap()
+
+def supports_mlock() -> bool:
+    """Check if mlock is supported by this libllama build."""
+    _maybe_init_backend()
+    return lib.llama_supports_mlock()
+
+def supports_gpu_offload() -> bool:
+    """Check if GPU offload is supported by this libllama build."""
+    _maybe_init_backend()
+    return lib.llama_supports_gpu_offload()
+
+def supports_rpc() -> bool:
+    """Check if RPC is supported by this libllama build."""
+    _maybe_init_backend()
+    return lib.llama_supports_rpc()
 
 # the optimal n_threads value (for text generation) is often equal to the number of physical
 # cores (for homogenous CPUs) or to the number of performance cores (for heterogenous CPUs)
@@ -174,8 +327,11 @@ def _batches_with_progress_bar(batches: list[list[int]]) -> Union[tqdm.tqdm, lis
     n_tokens = sum(len(batch) for batch in batches)
 
     if n_tokens < PROGRESS_BAR_N_TOKENS_MIN:
-        if (n_tokens > PROGRESS_BAR_N_TOKENS) or (n_batches > PROGRESS_BAR_N_BATCHES):
-            return tqdm.tqdm(batches, desc='decoding input batches', unit="batch")
+        return batches
+
+    if (n_tokens > PROGRESS_BAR_N_TOKENS) or (n_batches > PROGRESS_BAR_N_BATCHES):
+        return tqdm.tqdm(batches, desc='decoding input batches', unit="batch")
+
     return batches
 
 def split_tokens_into_batches(tokens: list[int], n_batch: int) -> list[list[int]]:
@@ -247,7 +403,7 @@ class _LlamaStopwatch:
         self.generic_start_time = time.time_ns()
 
     def stop_generic(self):
-        """Stop generic stopwatch"""
+        """Stop generic stopwatch (not shown in print_stats)"""
         if self.generic_start_time is not None:
             self.generic_elapsed_time += time.time_ns() - self.generic_start_time
             self.generic_start_time = None
@@ -455,6 +611,7 @@ class QuickGGUFReader:
 #
 # InferenceLock
 #
+# TODO: multi-seq
 
 class InferenceLockException(Exception):
     pass
@@ -521,15 +678,25 @@ class _LlamaModel:
         tensor_buft_override:        Optional[list[ptr]]   = None,
         n_gpu_layers:                Optional[int]         = None,
         split_mode:                  Optional[int]         = None,
+        load_mode:                   Optional[int]         = None,
+        lazy_mode:                   Optional[int]         = None,
         main_gpu:                    Optional[int]         = None,
         tensor_split:                Optional[list[float]] = None,
-        rpc_servers:                 Optional[str]         = None,
         kv_overrides:                Optional[list[ptr]]   = None,
         vocab_only:                  Optional[bool]        = None,
-        use_mmap:                    Optional[bool]        = None,
-        use_mlock:                   Optional[bool]        = None,
-        check_tensors:               Optional[bool]        = None
+        check_tensors:               Optional[bool]        = None,
+        use_extra_bufts:             Optional[bool]        = None,
+        no_host:                     Optional[bool]        = None,
+        no_alloc:                    Optional[bool]        = None,
+        load_mtp:                    Optional[bool]        = None
     ):
+        """`llama_model_params` no longer has `use_mmap`/`use_mlock`/`rpc_servers`.
+
+        - mmap/mlock are now expressed via `load_mode` (see `libllama.LlamaLoadMode`);
+          `Llama.__init__` still accepts the legacy booleans and translates them.
+        - RPC is no longer a model parameter at all. RPC endpoints are registered with the
+          ggml backend registry (`ggml_backend_rpc_add_server`) and then show up in
+          `devices`. There is nothing to translate here."""
         if not path_model.lower().endswith('.gguf'):
             raise ValueError(
                 f"_LlamaModel.__init__: the given path_model {path_model!r} does not end "
@@ -551,17 +718,17 @@ class _LlamaModel:
                 lib.llama_model_tensor_buft_override_p * (len(tensor_buft_override) + 1)
             )(*tensor_buft_override, None)
         if n_gpu_layers is not None:
-            self.params.n_gpu_layers = (
-                n_gpu_layers
-            ) if n_gpu_layers >= 0 else lib.MAX_OFFLOAD_LAYERS
+            self.params.n_gpu_layers = -1 if n_gpu_layers < 0 else n_gpu_layers
         if split_mode is not None:
             self.params.split_mode = split_mode
+        if load_mode is not None:
+            self.params.load_mode = load_mode
+        if lazy_mode is not None:
+            self.params.lazy_mode = lazy_mode
         if main_gpu is not None:
             self.params.main_gpu = main_gpu
         if tensor_split is not None:
             self.params.tensor_split = (ctypes.c_float * len(tensor_split))(*tensor_split)
-        if rpc_servers is not None:
-            self.params.rpc_servers = rpc_servers.encode('utf-8')
 
         # create the ctypes function pointer instance and store it as an attribute of this
         # `_LlamaModel` to keep it alive
@@ -577,12 +744,16 @@ class _LlamaModel:
             )(*kv_overrides)
         if vocab_only is not None:
             self.params.vocab_only = vocab_only
-        if use_mmap is not None:
-            self.params.use_mmap = use_mmap
-        if use_mlock is not None:
-            self.params.use_mlock = use_mlock
         if check_tensors is not None:
             self.params.check_tensors = check_tensors
+        if use_extra_bufts is not None:
+            self.params.use_extra_bufts = use_extra_bufts
+        if no_host is not None:
+            self.params.no_host = no_host
+        if no_alloc is not None:
+            self.params.no_alloc = no_alloc
+        if load_mtp is not None:
+            self.params.load_mtp = load_mtp
 
         # load model
         with suppress_output(disable=get_verbose()):
@@ -605,34 +776,42 @@ class _LlamaCtx:
         self,
         model: _LlamaModel,
 
-        n_ctx:               Optional[int]     = None,
-        n_batch:             Optional[int]     = None,
-        n_ubatch:            Optional[int]     = None,
-        n_seq_max:           Optional[int]     = None,
-        n_threads:           Optional[int]     = None,
-        n_threads_batch:     Optional[int]     = None,
-        rope_scaling_type:   Optional[int]     = None,
-        pooling_type:        Optional[int]     = None,
-        attention_type:      Optional[int]     = None,
-        rope_freq_base:      Optional[float]   = None,
-        rope_freq_scale:     Optional[float]   = None,
-        yarn_ext_factor:     Optional[float]   = None,
-        yarn_attn_factor:    Optional[float]   = None,
-        yarn_beta_fast:      Optional[float]   = None,
-        yarn_beta_slow:      Optional[float]   = None,
-        yarn_orig_ctx:       Optional[int]     = None,
-        defrag_thold:        Optional[float]   = None,
+        n_ctx:                   Optional[int]   = None,
+        n_batch:                 Optional[int]   = None,
+        n_ubatch:                Optional[int]   = None,
+        n_seq_max:               Optional[int]   = None,
+        n_rs_seq:                Optional[int]   = None,
+        n_outputs_max:           Optional[int]   = None,
+        n_outputs_max_per_seq:   Optional[int]   = None,
+        n_threads:               Optional[int]   = None,
+        n_threads_batch:         Optional[int]   = None,
+        ctx_type:                Optional[int]   = None,
+        rope_scaling_type:       Optional[int]   = None,
+        pooling_type:            Optional[int]   = None,
+        attention_type:          Optional[int]   = None,
+        flash_attn_type:         Optional[int]   = None,
+        rope_freq_base:          Optional[float] = None,
+        rope_freq_scale:         Optional[float] = None,
+        yarn_ext_factor:         Optional[float] = None,
+        yarn_attn_factor:        Optional[float] = None,
+        yarn_beta_fast:          Optional[float] = None,
+        yarn_beta_slow:          Optional[float] = None,
+        yarn_orig_ctx:           Optional[int]   = None,
         # TODO: cb_eval + cb_eval_user_data
-        type_k:              Optional[int]     = None,
-        type_v:              Optional[int]     = None,
-        embeddings:          Optional[bool]    = None,
-        offload_kqv:         Optional[bool]    = None,
-        flash_attn:          Optional[bool]    = None,
-        no_perf:             Optional[bool]    = None,
+        type_k:                  Optional[int]   = None,
+        type_v:                  Optional[int]   = None,
+        moe_cache_size:          Optional[int]   = None,
+        moe_cache_cpu_share:     Optional[float] = None,
+        embeddings:              Optional[bool]  = None,
+        offload_kqv:             Optional[bool]  = None,
+        no_perf:                 Optional[bool]  = None,
         # TODO: abort_callback + abort_callback_data
-        op_offload:          Optional[bool]    = None,
-        swa_full:            Optional[bool]    = None
+        op_offload:              Optional[bool]  = None,
+        swa_full:                Optional[bool]  = None,
+        kv_unified:              Optional[bool]  = None
     ):
+        """NOTE: `flash_attn` (bool) became `flash_attn_type` (`LlamaFlashAttnType`). Pass an
+        enum value here; `Llama.__init__` translates the legacy boolean for you."""
         _maybe_init_backend()
 
         self.ctx = None
@@ -648,16 +827,26 @@ class _LlamaCtx:
             self.params.n_ubatch = n_ubatch
         if n_seq_max is not None:
             self.params.n_seq_max = n_seq_max
+        if n_rs_seq is not None:
+            self.params.n_rs_seq = n_rs_seq
+        if n_outputs_max is not None:
+            self.params.n_outputs_max = n_outputs_max
+        if n_outputs_max_per_seq is not None:
+            self.params.n_outputs_max_per_seq = n_outputs_max_per_seq
         if n_threads is not None:
             self.params.n_threads = n_threads
         if n_threads_batch is not None:
             self.params.n_threads_batch = n_threads_batch
+        if ctx_type is not None:
+            self.params.ctx_type = ctx_type
         if rope_scaling_type is not None:
             self.params.rope_scaling_type = rope_scaling_type
         if pooling_type is not None:
             self.params.pooling_type = pooling_type
         if attention_type is not None:
             self.params.attention_type =  attention_type
+        if flash_attn_type is not None:
+            self.params.flash_attn_type = flash_attn_type
         if rope_freq_base is not None:
             self.params.rope_freq_base = rope_freq_base
         if rope_freq_scale is not None:
@@ -672,8 +861,6 @@ class _LlamaCtx:
             self.params.yarn_beta_slow = yarn_beta_slow
         if yarn_orig_ctx is not None:
             self.params.yarn_orig_ctx = yarn_orig_ctx
-        if defrag_thold is not None:
-            self.params.defrag_thold = defrag_thold
 
         # create the ctypes function pointer instance and store it as an attribute of this
         # `_LlamaCtx` to keep it alive
@@ -698,20 +885,32 @@ class _LlamaCtx:
             log(f'type_k value {_k} is unsupported; program may fail', 2)
         if _v not in _SUPPORTED_KV_TYPES:
             log(f'type_v value {_v} is unsupported; program may fail', 2)
-        if (not flash_attn) and (_v not in [
+
+        # quantized V cache needs flash attention; AUTO is fine because the backend gets to
+        # pick a configuration that actually works, DISABLED is not
+        _fa = self.params.flash_attn_type
+        if (_fa not in _FA_TYPES_WITH_QUANT_V) and (_v not in [
             lib.GGMLType.GGML_TYPE_F32, lib.GGMLType.GGML_TYPE_F16, lib.GGMLType.GGML_TYPE_BF16
         ]):
-            log(f'V cache quantization requires flash_attn; program may fail', 2)
+            log(
+                f'V cache quantization ({_kv_type_to_str(_v)}) requires flash attention, but '
+                f'flash_attn_type is {_flash_attn_type_to_str(_fa)}; program may fail', 2
+            )
+
+        if moe_cache_size is not None:
+            self.params.moe_cache_size = moe_cache_size
+        if moe_cache_cpu_share is not None:
+            self.params.moe_cache_cpu_share = moe_cache_cpu_share
         if embeddings is not None:
             self.params.embeddings = embeddings
         if offload_kqv is not None:
             self.params.offload_kqv = offload_kqv
-        if flash_attn is not None:
-            self.params.flash_attn = flash_attn
         if no_perf is not None:
             self.params.no_perf = no_perf
         if op_offload is not None:
             self.params.op_offload = op_offload
+        if kv_unified is not None:
+            self.params.kv_unified = kv_unified
 
         # enable proper SWA support unless explicitly disabled
         # (`swa_full` disables SWA for models which natively use it)
@@ -742,7 +941,7 @@ class _LlamaCtx:
             with suppress_output(disable=get_verbose()):
                 lib.llama_free(self.ctx)
             self.ctx = None
-        self.memory = None
+        self.mem = None
 
 #
 # top-level public interface
@@ -768,17 +967,21 @@ class Llama:
         self,
         path_model: str,
 
-        n_gpu_layers:    int           = 0,
-        n_ctx:           int           = 512,
-        n_threads:       int           = 0,
-        n_threads_batch: int           = 0,
-        type_k:          Optional[int] = None,
-        type_v:          Optional[int] = None,
-        offload_kqv:     bool          = False,
-        flash_attn:      bool          = False,
-        warmup:          bool          = False,
-        verbose:         bool          = True,
-        vocab_only:      bool          = False,
+        n_gpu_layers:     int             = 0,
+        n_ctx:            int             = 8192,
+        n_threads:        int             = 0,
+        n_threads_batch:  int             = 0,
+        type_k:           Optional[int]   = None,
+        type_v:           Optional[int]   = None,
+        offload_kqv:      bool            = True,
+        flash_attn:       Optional[bool]  = None,
+        flash_attn_type:  Optional[int]   = None,
+        load_mode:        Optional[int]   = None,
+        use_mmap:         Optional[bool]  = None,
+        use_mlock:        Optional[bool]  = None,
+        warmup:           bool            = False,
+        verbose:          bool            = False,
+        vocab_only:       bool            = False,
         **kwargs
     ):
         """Load a llama model from a file
@@ -788,22 +991,15 @@ class Llama:
         - n_gpu_layers:
             How many of the model's layers should be offloaded from CPU to GPU.
             Values less than 0 will attempt to offload all layers. Default is 0.
-        - use_mmap:
-            Whether to memory-map the model. Changing this to False will cause
-            slower load times. Default is True. 
-        - use_mlock:
-            Whether to lock the model into memory, which can prevents page-outs.
-            Changing this to True can cause slower load times and increased
-            memory usage. Default is False.
         - n_ctx:
             The context length at which to load the model, in tokens. Default is
-            512, which is very small. Increase as needed. Values 0 or less will
-            attempt to load the native context length of the model (which may be
-            very large).
+            8192. Increase as needed to support longer inputs and outputs.
+            Values 0 or less will attempt to load the native context length of
+            the model (which may be very large).
         - n_batch:
-            The maximum number of tokens to process at once. Higher values
-            will increase prompt processing speed at expense of increased memory
-            usage. Values must be between 32 and n_ctx, inclusive.
+            (via kwargs) The maximum number of tokens to process at once. Higher
+            values will increase prompt processing speed at expense of increased
+            memory usage. Values must be between 32 and n_ctx, inclusive.
         - n_threads:
             Number of threads to use for batch size == 1.
         - n_threads_batch:
@@ -813,25 +1009,60 @@ class Llama:
             In most cases, this must be the same as `type_v`.
         - type_v:
             The `libllama.GGMLType` to use for the V cache. Default is 1 (f16).
-            In most cases, this must be the same as `type_k`. Values other than
-            0 and 1 are not compatible with `flash_attn=True`.
+            In most cases, this must be the same as `type_k`. Quantized types are
+            only usable when flash attention is not explicitly disabled.
         - offload_kqv:
             Whether to offload the K, Q, V caches to the GPU, which can greatly
             improve prompt processing speed at the cost of increased VRAM usage.
             Default is False for compatability reasons. Recommended to set to
             True if possible.
+        - flash_attn_type:
+            A `libllama.LlamaFlashAttnType` value: AUTO (-1, let the backend
+            decide), DISABLED (0) or ENABLED (1). This replaces the old boolean
+            `flash_attn` parameter and takes precedence over it when both are
+            given. Default is None, which leaves the libllama default in place
+            (AUTO).
         - flash_attn:
-            Whether to use Flash Attention, which decreases memory usage and
-            can increase both prompt processing and text generation speed,
-            especially at long context lengths. Default is False for compatability reasons.
-            Recommended to set to True if possible.
+            Deprecated boolean shim for `flash_attn_type`. True -> ENABLED,
+            False -> DISABLED, None -> AUTO. Defaults to None (AUTO), which lets
+            llama.cpp enable flash attention where it is known to be safe.
+        - load_mode:
+            A `libllama.LlamaLoadMode` value: AUTO (-1), NONE (0), MMAP (1),
+            MLOCK (2), MMAP_MLOCK (3) or DIRECT_IO (4). This replaces the old
+            `use_mmap`/`use_mlock` pair and takes precedence over them. Default
+            is None, which leaves the libllama default in place (AUTO).
+        - use_mmap:
+            Deprecated boolean shim for `load_mode`. See `_resolve_load_mode`.
+        - use_mlock:
+            Deprecated boolean shim for `load_mode`. See `_resolve_load_mode`.
+        - lazy_mode:
+            (via kwargs) A `libllama.LlamaLazyMode` value: OFF (0), AUTO (1) or
+            ON (2). Controls on-demand reading of tensors marked by the arch;
+            requires mmap.
+        - use_extra_bufts:
+            (via kwargs) Whether to use extra buffer types (used for weight
+            repacking). libllama default is True.
+        - no_host:
+            (via kwargs) Bypass the host buffer, allowing extra buffers to be used.
+        - no_alloc:
+            (via kwargs) Only load metadata and simulate memory allocations.
+        - load_mtp:
+            (via kwargs) Whether to load MTP (multi-token-prediction) layers.
+        - kv_unified:
+            (via kwargs) Use a unified buffer across input sequences when
+            computing attention. Try disabling when n_seq_max > 1.
         - warmup:
-            Whether to warm-up the model with an empty run. This reduces the
-            latency of the first generation at the cost of a slower load time.
+            Whether to warm-up the model with a dummy decode pass. This reduces
+            the latency of the first generation at the cost of a slower load time.
         - verbose:
             Print informational output when loading model as well as at
             runtime. Default is True. If set to False, warnings and errors
-            will still be shown."""
+            will still be shown.
+
+        NOTE: `rpc_servers` is no longer a model parameter in llama.cpp. RPC
+        endpoints are now registered with the ggml backend registry and appear
+        as regular devices; passing `rpc_servers` here is ignored (with a
+        warning)."""
 
         if not os.path.exists(path_model):
             raise FileNotFoundError(
@@ -844,6 +1075,25 @@ class Llama:
             )
 
         set_verbose(verbose)
+
+        # `rpc_servers` was removed from `llama_model_params`; tell the user instead of
+        # silently dropping their configuration
+        if kwargs.get('rpc_servers') is not None:
+            log(
+                f'Llama: the rpc_servers parameter has been removed from llama.cpp '
+                f'(RPC endpoints are now registered with the ggml backend registry and show '
+                f'up as regular devices); ignoring the value that was passed', 2
+            )
+        # same deal for `defrag_thold`, which was removed from `llama_context_params`
+        if kwargs.get('defrag_thold') is not None:
+            log(
+                f'Llama: the defrag_thold parameter has been removed from llama.cpp '
+                f'(KV cache defragmentation is now handled internally); ignoring the value '
+                f'that was passed', 2
+            )
+
+        _load_mode        = _resolve_load_mode(load_mode, use_mmap, use_mlock)
+        _flash_attn_type  = _resolve_flash_attn_type(flash_attn_type, flash_attn)
 
         self.metadata = QuickGGUFReader.load_metadata(path_model)
 
@@ -859,14 +1109,17 @@ class Llama:
             tensor_buft_override = kwargs.get('tensor_buft_override'),
             n_gpu_layers         = n_gpu_layers,
             split_mode           = kwargs.get('split_mode'),
+            load_mode            = _load_mode,
+            lazy_mode            = kwargs.get('lazy_mode'),
             main_gpu             = kwargs.get('main_gpu'),
             tensor_split         = kwargs.get('tensor_split'),
-            rpc_servers          = kwargs.get('rpc_servers'),
             kv_overrides         = kwargs.get('kv_overrides'),
             vocab_only           = self.vocab_only,
-            use_mmap             = kwargs.get('use_mmap'),
-            use_mlock            = kwargs.get('use_mlock'),
-            check_tensors        = kwargs.get('check_tensors')
+            check_tensors        = kwargs.get('check_tensors'),
+            use_extra_bufts      = kwargs.get('use_extra_bufts'),
+            no_host              = kwargs.get('no_host'),
+            no_alloc             = kwargs.get('no_alloc'),
+            load_mtp             = kwargs.get('load_mtp')
         )
 
         self._vocab = lib.llama_model_get_vocab(self._model.model)
@@ -912,32 +1165,38 @@ class Llama:
             )
 
             self._ctx = _LlamaCtx(
-                model             = self._model,
-                n_ctx             = _n_ctx,
-                n_batch           = kwargs.get('n_batch'),
-                n_ubatch          = kwargs.get('n_ubatch'),
-                n_seq_max         = kwargs.get('n_seq_max'),
-                n_threads         = _n_threads,
-                n_threads_batch   = _n_threads_batch,
-                rope_scaling_type = kwargs.get('rope_scaling_type'),
-                pooling_type      = kwargs.get('pooling_type'),
-                attention_type    = kwargs.get('attention_type'),
-                rope_freq_base    = _rope_freq_base,
-                rope_freq_scale   = kwargs.get('rope_freq_scale'),
-                yarn_ext_factor   = kwargs.get('yarn_ext_factor'),
-                yarn_attn_factor  = kwargs.get('yarn_attn_factor'),
-                yarn_beta_fast    = kwargs.get('yarn_beta_fast'),
-                yarn_beta_slow    = kwargs.get('yarn_beta_slow'),
-                yarn_orig_ctx     = kwargs.get('yarn_orig_ctx'),
-                defrag_thold      = kwargs.get('defrag_thold'),
-                type_k            = type_k,
-                type_v            = type_v,
-                embeddings        = kwargs.get('embeddings'),
-                offload_kqv       = offload_kqv,
-                flash_attn        = flash_attn,
-                no_perf           = kwargs.get('no_perf'),
-                op_offload        = kwargs.get('op_offload'),
-                swa_full          = kwargs.get('swa_full')
+                model                   = self._model,
+                n_ctx                   = _n_ctx,
+                n_batch                 = kwargs.get('n_batch'),
+                n_ubatch                = kwargs.get('n_ubatch'),
+                n_seq_max               = kwargs.get('n_seq_max'),
+                n_rs_seq                = kwargs.get('n_rs_seq'),
+                n_outputs_max           = kwargs.get('n_outputs_max'),
+                n_outputs_max_per_seq   = kwargs.get('n_outputs_max_per_seq'),
+                n_threads               = _n_threads,
+                n_threads_batch         = _n_threads_batch,
+                ctx_type                = kwargs.get('ctx_type'),
+                rope_scaling_type       = kwargs.get('rope_scaling_type'),
+                pooling_type            = kwargs.get('pooling_type'),
+                attention_type          = kwargs.get('attention_type'),
+                flash_attn_type         = _flash_attn_type,
+                rope_freq_base          = _rope_freq_base,
+                rope_freq_scale         = kwargs.get('rope_freq_scale'),
+                yarn_ext_factor         = kwargs.get('yarn_ext_factor'),
+                yarn_attn_factor        = kwargs.get('yarn_attn_factor'),
+                yarn_beta_fast          = kwargs.get('yarn_beta_fast'),
+                yarn_beta_slow          = kwargs.get('yarn_beta_slow'),
+                yarn_orig_ctx           = kwargs.get('yarn_orig_ctx'),
+                type_k                  = type_k,
+                type_v                  = type_v,
+                moe_cache_size          = kwargs.get('moe_cache_size'),
+                moe_cache_cpu_share     = kwargs.get('moe_cache_cpu_share'),
+                embeddings              = kwargs.get('embeddings'),
+                offload_kqv             = offload_kqv,
+                no_perf                 = kwargs.get('no_perf'),
+                op_offload              = kwargs.get('op_offload'),
+                swa_full                = kwargs.get('swa_full'),
+                kv_unified              = kwargs.get('kv_unified')
             )
 
             #
@@ -967,9 +1226,9 @@ class Llama:
                 )
             if actual_n_ctx == 512:
                 log(
-                    f'you are using the default n_ctx value {actual_n_ctx}, which '
-                    f'is very small. increase n_ctx as needed to support longer '
-                    f'inputs and outputs (this model supports up to {self.n_ctx_train()})', 2
+                    f'n_ctx value {actual_n_ctx} is very small. increase n_ctx as '
+                    f'needed to support longer inputs and outputs (this model '
+                    f'supports up to {self.n_ctx_train()})', 2
                 )
 
             self._stopwatch = _LlamaStopwatch()
@@ -980,13 +1239,18 @@ class Llama:
 
             self._name                  = self.name()
             self._n_ctx                 = self.n_ctx()
+            self._n_ctx_seq             = self.n_ctx_seq()
             self._n_batch               = self.n_batch()
             self._n_ubatch              = self.n_ubatch()
             self._n_seq_max             = self.n_seq_max()
+            self._n_rs_seq              = self.n_rs_seq()
             self._n_vocab               = self.n_vocab()
             self._n_ctx_train           = self.n_ctx_train()
             self._n_embd                = self.n_embd()
+            self._n_embd_inp            = self.n_embd_inp()
+            self._n_embd_out            = self.n_embd_out()
             self._n_layer               = self.n_layer()
+            self._n_layer_nextn         = self.n_layer_nextn()
             self._n_attn_head           = self.n_attn_head()
             self._n_kv_head             = self.n_kv_head()
             self._n_swa                 = self.n_swa()
@@ -995,27 +1259,28 @@ class Llama:
             self._rope_type             = self.rope_type()
             self._rope_freq_scale_train = self.rope_freq_scale_train()
             self._model_size            = self.model_size()
+            self._model_ftype           = self.model_ftype()
+            self._ftype_name            = self.ftype_name()
             self._chat_template         = self.chat_template()
             self._n_params              = self.n_params()
             self._bpw                   = self.bpw()
             self._has_encoder           = self.has_encoder()
             self._has_decoder           = self.has_decoder()
+            self._decoder_start_token   = self.decoder_start_token()
             self._is_recurrent          = self.is_recurrent()
+            self._is_hybrid             = self.is_hybrid()
+            self._is_diffusion          = self.is_diffusion()
             self._token_bos             = self.token_bos()
             self._token_eos             = self.token_eos()
             self._token_eot             = self.token_eot()
             self._token_sep             = self.token_sep()
             self._token_nl              = self.token_nl()
             self._token_pad             = self.token_pad()
+            self._token_mask            = self.token_mask()
             self._add_bos_token         = self.add_bos_token()
             self._add_eos_token         = self.add_eos_token()
             self._add_sep_token         = self.add_sep_token()
-            self._token_fim_pre         = self.token_fim_pre()
-            self._token_fim_suf         = self.token_fim_suf()
-            self._token_fim_mid         = self.token_fim_mid()
-            self._token_fim_pad         = self.token_fim_pad()
-            self._token_fim_rep         = self.token_fim_rep()
-            self._token_fim_sep         = self.token_fim_sep()
+            self._suppress_tokens       = self.suppress_tokens()
 
             self.eog_tokens = [i for i in range(self._n_vocab) if self.token_is_eog(i)]
             """A list of all tokens in the vocab that are marked as EOG (End-Of-Generation)"""
@@ -1039,6 +1304,7 @@ class Llama:
             return (
                 f"Llama("
                 f"path_model={self._model.path_model!r}, "
+                f"load_mode={_load_mode_to_str(self._model.params.load_mode)}, "
                 f"vocab_only={self.vocab_only}"
                 f")"
             )
@@ -1046,11 +1312,12 @@ class Llama:
             f"Llama("
             f"path_model={self._model.path_model!r}, "
             f"n_gpu_layers={self._model.params.n_gpu_layers}, "
+            f"load_mode={_load_mode_to_str(self._model.params.load_mode)}, "
             f"n_ctx={self._n_ctx}, "
-            f"type_k={self._ctx.params.type_k}, "
-            f"type_v={self._ctx.params.type_v}, "
+            f"type_k={_kv_type_to_str(self._ctx.params.type_k)}, "
+            f"type_v={_kv_type_to_str(self._ctx.params.type_v)}, "
             f"offload_kqv={self._ctx.params.offload_kqv}, "
-            f"flash_attn={self._ctx.params.flash_attn}, "
+            f"flash_attn_type={_flash_attn_type_to_str(self._ctx.params.flash_attn_type)}, "
             f"vocab_only={self.vocab_only}"
             f")"
         )
@@ -1092,21 +1359,29 @@ class Llama:
                 )
 
     def warmup(self) -> None:
-        """Warm-up the model. This also resets the model state."""
+        """Warm up the model, then reset the model state.
+
+        llama.cpp used to expose `llama_set_warmup()`, which activated every model tensor
+        during `llama_decode()` so that lazily-loaded (MoE) weights and the compute graphs
+        were resident before the first real request. That function is deprecated upstream
+        ("user code should do warmup runs manually") and is no longer wrapped by `libllama`,
+        so the warm-up is now an explicit dummy decode pass:
+
+        1. a prompt-processing batch of up to `n_batch` tokens (builds/warms the pp graph)
+        2. a single-token decode right after it (builds/warms the tg graph)
+        3. `Llama.reset()`
+
+        This is done through the low-level `_internals` decoders rather than `Llama.eval`
+        so the stopwatch statistics of a real generation are not polluted by the warmup."""
         if self.vocab_only:
             raise RuntimeError('Llama.warmup: this instance is vocab-only')
         _not_null(self._ctx.ctx, "self._ctx.ctx", "Llama.warmup")
 
-        with suppress_output(disable=get_verbose()):
+        with suppress_output(disable=get_debug()):
             self.reset()
-            lib.llama_set_warmup(self._ctx.ctx, True)
-
-        log_verbose('warmup: single token decode ...')
-        with self._lock:
-            _internals.decode_tg(self._ctx.ctx, 0, 0)
-
-        with suppress_output(disable=get_verbose()):
-            lib.llama_set_warmup(self._ctx.ctx, False)
+            self.generate(input_tokens=[0], n_predict=3)
+            self.reset()
+            self.generate(input_tokens=[0]*self._n_ubatch, n_predict=3)
             self.reset()
         log_verbose('warmup: done')
 
@@ -1117,18 +1392,25 @@ class Llama:
         _not_null(self._ctx.ctx, "self._ctx.ctx", "Llama.n_ctx")
         return lib.llama_n_ctx(self._ctx.ctx)
 
+    def n_ctx_seq(self) -> int:
+        """Get the current context length per sequence (n_ctx / n_seq_max, approximately)."""
+        if self.vocab_only:
+            raise RuntimeError('Llama.n_ctx_seq: this instance is vocab-only')
+        _not_null(self._ctx.ctx, "self._ctx.ctx", "Llama.n_ctx_seq")
+        return lib.llama_n_ctx_seq(self._ctx.ctx)
+
     def n_batch(self) -> int:
         """Get the current batch size of the context."""
-        _not_null(self._ctx.ctx, "self._ctx.ctx", "Llama.n_batch")
         if self.vocab_only:
             raise RuntimeError('Llama.n_batch: this instance is vocab-only')
+        _not_null(self._ctx.ctx, "self._ctx.ctx", "Llama.n_batch")
         return lib.llama_n_batch(self._ctx.ctx)
 
     def n_ubatch(self) -> int:
         """Get the current micro-batch size of the context."""
         if self.vocab_only:
             raise RuntimeError('Llama.n_ubatch: this instance is vocab-only')
-        _not_null(self._ctx.ctx, "self._ctx.ctx", "Llama.n_batch")
+        _not_null(self._ctx.ctx, "self._ctx.ctx", "Llama.n_ubatch")
         return lib.llama_n_ubatch(self._ctx.ctx)
 
     def n_seq_max(self) -> int:
@@ -1137,6 +1419,14 @@ class Llama:
             raise RuntimeError('Llama.n_seq_max: this instance is vocab-only')
         _not_null(self._ctx.ctx, "self._ctx.ctx", "Llama.n_seq_max")
         return lib.llama_n_seq_max(self._ctx.ctx)
+
+    def n_rs_seq(self) -> int:
+        """Get the number of recurrent-state snapshots per sequence for rollback
+        (0 = no rollback)."""
+        if self.vocab_only:
+            raise RuntimeError('Llama.n_rs_seq: this instance is vocab-only')
+        _not_null(self._ctx.ctx, "self._ctx.ctx", "Llama.n_rs_seq")
+        return lib.llama_n_rs_seq(self._ctx.ctx)
 
     def n_params(self) -> int:
         """Get the total number of parameters in the model."""
@@ -1158,10 +1448,29 @@ class Llama:
         _not_null(self._model.model, "self._model.model", "Llama.n_embd")
         return lib.llama_model_n_embd(self._model.model)
 
+    def n_embd_inp(self) -> int:
+        """Get the size of the input embeddings.
+
+        This is the width that token embeddings passed to `llama_decode()` must have."""
+        _not_null(self._model.model, "self._model.model", "Llama.n_embd_inp")
+        return lib.llama_model_n_embd_inp(self._model.model)
+
+    def n_embd_out(self) -> int:
+        """Get the size of the output embeddings.
+
+        This is the width of the vectors returned by `Llama.get_embeddings_*`."""
+        _not_null(self._model.model, "self._model.model", "Llama.n_embd_out")
+        return lib.llama_model_n_embd_out(self._model.model)
+
     def n_layer(self) -> int:
         """Get the number of layers in the model."""
         _not_null(self._model.model, "self._model.model", "Llama.n_layer")
         return lib.llama_model_n_layer(self._model.model)
+
+    def n_layer_nextn(self) -> int:
+        """Get the number of MTP (next-n) layers in the model."""
+        _not_null(self._model.model, "self._model.model", "Llama.n_layer_nextn")
+        return lib.llama_model_n_layer_nextn(self._model.model)
 
     def n_attn_head(self) -> int:
         """Get the number of attention heads in the model."""
@@ -1215,6 +1524,16 @@ class Llama:
         _not_null(self._model.model, "self._model.model", "Llama.model_size")
         return lib.llama_model_size(self._model.model)
 
+    def model_ftype(self) -> int:
+        """Get the model file type (quantization) as a `LlamaFType` value."""
+        _not_null(self._model.model, "self._model.model", "Llama.model_ftype")
+        return lib.llama_model_ftype(self._model.model)
+
+    def ftype_name(self) -> str:
+        """Get the model file type (quantization) as a string, e.g. "Q8_0" or
+        "Q4_K - Medium"."""
+        return lib.llama_ftype_name(self.model_ftype())
+
     def chat_template(self) -> Optional[str]:
         """Get the model's built-in chat template string. Returns None if not available."""
         _not_null(self._model.model, "self._model.model", "Llama.chat_template")
@@ -1230,10 +1549,27 @@ class Llama:
         _not_null(self._model.model, "self._model.model", "Llama.has_decoder")
         return lib.llama_model_has_decoder(self._model.model)
 
+    def decoder_start_token(self) -> Optional[int]:
+        """Get the token that must be fed to the decoder to start generating an output
+        sequence. Returns None for non encoder-decoder models."""
+        _not_null(self._model.model, "self._model.model", "Llama.decoder_start_token")
+        tok_id = lib.llama_model_decoder_start_token(self._model.model)
+        return tok_id if tok_id != lib.LLAMA_TOKEN_NULL else None
+
     def is_recurrent(self) -> bool:
-        """If the model is recurrent."""
+        """If the model is recurrent (like Mamba, RWKV, etc.)."""
         _not_null(self._model.model, "self._model.model", "Llama.is_recurrent")
         return lib.llama_model_is_recurrent(self._model.model)
+
+    def is_hybrid(self) -> bool:
+        """If the model is hybrid (like Jamba, Granite, etc.)."""
+        _not_null(self._model.model, "self._model.model", "Llama.is_hybrid")
+        return lib.llama_model_is_hybrid(self._model.model)
+
+    def is_diffusion(self) -> bool:
+        """If the model is diffusion-based (like LLaDA, Dream, etc.)."""
+        _not_null(self._model.model, "self._model.model", "Llama.is_diffusion")
+        return lib.llama_model_is_diffusion(self._model.model)
 
     #
     # KV cache / memory mgmt
@@ -1368,6 +1704,12 @@ class Llama:
         tok_id = lib.llama_vocab_pad(self._vocab)
         return tok_id if tok_id != lib.LLAMA_TOKEN_NULL else None
 
+    def token_mask(self) -> Optional[int]:
+        """Get the MASK token. Return None if not available."""
+        _not_null(self._vocab, "self._vocab", "Llama.token_mask")
+        tok_id = lib.llama_vocab_mask(self._vocab)
+        return tok_id if tok_id != lib.LLAMA_TOKEN_NULL else None
+
     def add_bos_token(self) -> bool:
         """If the model is configured to add a BOS token when tokenizing"""
         _not_null(self._vocab, "self._vocab", "Llama.add_bos_token")
@@ -1382,6 +1724,14 @@ class Llama:
         """If the model is configured to add a SEP token when tokenizing"""
         _not_null(self._vocab, "self._vocab", "Llama.add_sep_token")
         return lib.llama_vocab_get_add_sep(self._vocab)
+
+    def suppress_tokens(self) -> list[int]:
+        """Get the model-specific suppress tokens (gguf key: tokenizer.ggml.suppress_tokens).
+
+        Returns an empty list if the model defines none."""
+        _not_null(self._vocab, "self._vocab", "Llama.suppress_tokens")
+        _n, tokens = lib.llama_vocab_get_suppress_tokens(self._vocab)
+        return tokens
 
     def tokenize(
         self,
@@ -1480,13 +1830,42 @@ class Llama:
         if n_input_tokens == 0:
             raise ValueError(f'Llama._set_cache_tokens: input_tokens cannot be empty')
 
+        # every token of the input occupies one context slot, so the binding constraint
+        # is simply that the whole input fits within the context window
+        if n_input_tokens > self._n_ctx:
+            raise ExceededContextLengthException(
+                f'Llama._set_cache_tokens: input of {n_input_tokens} tokens exceeds the '
+                f'context window of {self._n_ctx} tokens'
+            )
+
         # find how many tokens in the input are already in the memory
         self.pos = self._first_valid_pos(input_tokens)
 
-        if self.pos > self._n_ctx:
-            raise ExceededContextLengthException(
-                f'Llama._set_cache_tokens: no valid position within context window '
-                f'{self._n_ctx} (self.pos = {self.pos})'
+        # if the memory is being truncated, samplers with internal state (penalties, DRY,
+        # etc.) would still remember the removed tokens, so reset the default sampler
+        # chain to keep its state consistent with the cache
+        truncated = self.pos < len(self.context_tokens)
+
+        if truncated:
+            # recurrent-state models (Mamba, hybrid gated-delta-net, etc.) cannot roll
+            # their state back by removing positions unless the context was created with
+            # rollback snapshots (n_rs_seq > 0). seq_rm would leave the state
+            # inconsistent and the next decode would be rejected, so do a full reset and
+            # reprocess the whole input instead
+            if (self.is_recurrent or self.is_hybrid) and self._n_rs_seq == 0:
+                log_verbose(
+                    'Llama._set_cache_tokens: cache truncation requested on a '
+                    'recurrent/hybrid model without rollback snapshots; resetting the '
+                    'context and reprocessing the full input'
+                )
+                self.reset()
+                return input_tokens
+
+            if hasattr(self, '_default_sampler_params'):
+                self._default_sampler_params.reset()
+            log_verbose(
+                'Llama._set_cache_tokens: cache was truncated; default sampler state '
+                'has been reset'
             )
 
         # remove all tokens in the memory that are past that point
@@ -1508,7 +1887,10 @@ class Llama:
         """Decode a batch of one or more tokens, up to `Llama.n_batch()`. If `logits_all` is
         True, return the logits for all tokens in the batch. Otherwise, return None.
 
-        This function is used by `Llama.eval`, `Llama.generate`, `Llama.stream`, etc."""
+        This function is used by `Llama.eval`, `Llama.generate`, `Llama.stream`, etc.
+
+        NOTE: the caller must hold `Llama._lock` for the duration of the whole operation;
+        this method does not acquire the lock itself."""
 
         if self.vocab_only:
             raise RuntimeError('Llama._decode_batch: this instance is vocab-only')
@@ -1525,26 +1907,23 @@ class Llama:
 
         if n_batch_tokens > 1: # prompt processing
             if logits_all:
-                with self._lock:
-                    self._stopwatch.start_pp()
-                    batch_logits = _internals.decode_pp_with_logits(
-                        self._ctx.ctx, self.pos, batch_tokens, n_batch_tokens, self._n_vocab
-                    )
-                    self._stopwatch.stop_pp()
+                self._stopwatch.start_pp()
+                batch_logits = _internals.decode_pp_with_logits(
+                    self._ctx.ctx, self.pos, batch_tokens, n_batch_tokens, self._n_vocab
+                )
+                self._stopwatch.stop_pp()
             else:
-                with self._lock:
-                    self._stopwatch.start_pp()
-                    _internals.decode_pp(self._ctx.ctx, self.pos, batch_tokens, n_batch_tokens)
-                    self._stopwatch.stop_pp()
+                self._stopwatch.start_pp()
+                _internals.decode_pp(self._ctx.ctx, self.pos, batch_tokens, n_batch_tokens)
+                self._stopwatch.stop_pp()
             self._stopwatch.increment_pp_tokens(n_batch_tokens)
 
         elif n_batch_tokens == 1: # text generation
-            with self._lock:
-                self._stopwatch.start_tg()
-                batch_logits = _internals.decode_tg_with_logits(
-                    self._ctx.ctx, self.pos, batch_tokens[0], self._n_vocab
-                )
-                self._stopwatch.stop_tg()
+            self._stopwatch.start_tg()
+            batch_logits = _internals.decode_tg_with_logits(
+                self._ctx.ctx, self.pos, batch_tokens[0], self._n_vocab
+            )
+            self._stopwatch.stop_tg()
             self._stopwatch.increment_tg_tokens(1)
 
         else:
@@ -1566,10 +1945,31 @@ class Llama:
         """Evaluate the given tokens and update the model state.
 
         If `logits_all` is True, return the logits for all `input_tokens`. Otherwise, only
-        return the logits for last token (which are the predictions for the next token)."""
+        return the logits for last token (which are the predictions for the next token).
+
+        Holds `Llama._lock` for the entire evaluation, so no other inference operation
+        can interleave."""
 
         if self.vocab_only:
             raise RuntimeError('Llama.eval: this instance is vocab-only')
+
+        with self._lock:
+            return self._eval(input_tokens, logits_all)
+
+    def _eval(
+        self,
+        input_tokens: list[int],
+        logits_all: bool = False
+    ) -> np.ndarray:
+        """### INTERNAL
+
+        Implementation of `Llama.eval`. The caller must hold `Llama._lock`."""
+
+        if len(input_tokens) > self._n_ctx:
+            raise ExceededContextLengthException(
+                f'Llama.eval: input of {len(input_tokens)} tokens exceeds the context '
+                f'window of {self._n_ctx} tokens'
+            )
 
         self._stopwatch.reset()
         self._stopwatch.start_wall_time()
@@ -1626,10 +2026,31 @@ class Llama:
     def generate_single(
         self,
         input_tokens: list[int],
-        sampler_preset: Optional[object] = None, # FIXME
+        sampler_preset: Optional[SamplerPreset] = None,
         return_logits: bool = False
     ) -> Union[int, np.ndarray]:
-        """Generate a single token
+        """Generate a single token.
+
+        Holds `Llama._lock` for the entire operation, so no other inference operation
+        can interleave."""
+
+        if self.vocab_only:
+            raise RuntimeError('Llama.generate_single: this instance is vocab-only')
+
+        with self._lock:
+            return self._generate_single(input_tokens, sampler_preset, return_logits)
+
+    def _generate_single(
+        self,
+        input_tokens: list[int],
+        sampler_preset: Optional[SamplerPreset] = None,
+        return_logits: bool = False
+    ) -> Union[int, np.ndarray]:
+        """### INTERNAL
+
+        Implementation of `Llama.generate_single`. The caller must hold `Llama._lock`.
+
+        Generate a single token
 
         - input_tokens:
             The tokens to evaluate
@@ -1689,7 +2110,33 @@ class Llama:
         sampler_preset: Optional[SamplerPreset] = None,
         return_logits: bool = False
     ) -> Union[list[int], np.ndarray]:
-        """Generate new tokens and return them all at once
+        """Generate new tokens and return them all at once.
+
+        Holds `Llama._lock` for the entire generation, so no other inference operation
+        can interleave. Generation stops gracefully if the context window fills up.
+        See `_generate` for full parameter documentation."""
+
+        if self.vocab_only:
+            raise RuntimeError('Llama.generate: this instance is vocab-only')
+
+        with self._lock:
+            return self._generate(
+                input_tokens, n_predict, stop_tokens, sampler_preset, return_logits
+            )
+
+    def _generate(
+        self,
+        input_tokens: list[int],
+        n_predict: int,
+        stop_tokens: Optional[list[int]] = None,
+        sampler_preset: Optional[SamplerPreset] = None,
+        return_logits: bool = False
+    ) -> Union[list[int], np.ndarray]:
+        """### INTERNAL
+
+        Implementation of `Llama.generate`. The caller must hold `Llama._lock`.
+
+        Generate new tokens and return them all at once
 
         - input_tokens:
             The tokens to evaluate
@@ -1778,6 +2225,14 @@ class Llama:
                     log(f'inferred stop token {sampled_token} ({tok_str!r})')
                 break
 
+            # the context window is full; the sampled token is the last one that fits
+            if self.pos >= self._n_ctx:
+                log(
+                    f'Llama.generate: context length {self._n_ctx} reached; stopping '
+                    f'generation early', 2
+                )
+                break
+
             # decode the sampled token to get the logits for the following token
             if return_logits:
                 logits = self._decode_batch([sampled_token], True)
@@ -1802,7 +2257,34 @@ class Llama:
         sampler_preset: Optional[SamplerPreset] = None,
         yield_logits: bool = False
     ) -> Iterable[Union[int, np.ndarray]]:
-        """Return a Generator which yields tokens as they are generated
+        """Return a Generator which yields tokens as they are generated.
+
+        Holds `Llama._lock` for the entire generation (from the first yielded token
+        until the generator is exhausted or closed), so no other inference operation
+        can interleave. Generation stops gracefully if the context window fills up.
+        See `_stream` for full parameter documentation."""
+
+        if self.vocab_only:
+            raise RuntimeError('Llama.stream: this instance is vocab-only')
+
+        with self._lock:
+            yield from self._stream(
+                input_tokens, n_predict, stop_tokens, sampler_preset, yield_logits
+            )
+
+    def _stream(
+        self,
+        input_tokens: list[int],
+        n_predict: int,
+        stop_tokens: Optional[list[int]] = None,
+        sampler_preset: Optional[SamplerPreset] = None,
+        yield_logits: bool = False
+    ) -> Iterable[Union[int, np.ndarray]]:
+        """### INTERNAL
+
+        Implementation of `Llama.stream`. The caller must hold `Llama._lock`.
+
+        Return a Generator which yields tokens as they are generated
 
         - input_tokens:
             The tokens to evaluate
@@ -1880,6 +2362,13 @@ class Llama:
 
             if yield_logits:
                 if not is_stop_token:
+                    # the context window is full; this token cannot be decoded
+                    if self.pos >= self._n_ctx:
+                        log(
+                            f'Llama.stream: context length {self._n_ctx} reached; '
+                            f'stopping generation early', 2
+                        )
+                        break
                     # decode the token, yield the logits for the next prediction
                     logits = self._decode_batch([sampled_token], logits_all=True)
                     yield logits
@@ -1896,6 +2385,13 @@ class Llama:
                 break
 
             if not yield_logits:
+                # the context window is full; the token was yielded but cannot be decoded
+                if self.pos >= self._n_ctx:
+                    log(
+                        f'Llama.stream: context length {self._n_ctx} reached; stopping '
+                        f'generation early', 2
+                    )
+                    break
                 self._decode_batch([sampled_token], logits_all=False)
 
         # done generating, show stopwatch stats
@@ -1994,11 +2490,13 @@ class Llama:
             log_verbose(f'benchmark: generating {n_tokens_tg} tokens ... please wait ...')
             with suppress_output(disable=get_debug()):
                 self.reset()
+                # one tg decode happens per predicted token, so the timed token count
+                # matches n_tokens_tg exactly
                 self.generate(
                     input_tokens=[0],
-                    n_predict=n_tokens_tg - 1,
+                    n_predict=n_tokens_tg,
                     stop_tokens=[],
-                    sampler_preset=SamplerPreset(seed=42, top_k=1, temp=0.0) # FIXME
+                    sampler_preset=SamplerPreset(seed=42, top_k=1, temp=0.0)
                 )
             tg_ns = self._stopwatch.get_elapsed_time_tg()
             total_tg_time_ns += tg_ns
@@ -2037,7 +2535,7 @@ class Llama:
         _not_null(self._ctx.ctx, 'self._ctx.ctx', 'Llama.sample_greedy')
         return _internals.sample_greedy(self._ctx.ctx)
 
-    def sampler_params_from_preset(self, sampler_preset: object) -> SamplerParams: # FIXME
+    def sampler_params_from_preset(self, sampler_preset: SamplerPreset) -> SamplerParams:
         """Create and return a new `SamplerParams` object for this Llama using the provided
         `SamplerPreset`.
 
@@ -2154,7 +2652,11 @@ class Llama:
         return (self.model_size() * 8) / self.n_params()
 
     def save_state(self, file_path: str) -> None:
-        """Save the current state of the context to a file"""
+        """Save the current state of the context to a file.
+
+        NOTE: session files are versioned. This build of libllama writes sessions with
+        `LLAMA_SESSION_VERSION == 11` (and state-seq files with `LLAMA_STATE_SEQ_VERSION == 4`).
+        A session written by an older easy-llama will fail to load here, and vice versa."""
         if self.vocab_only:
             raise RuntimeError('Llama.save_state: this instance is vocab-only')
 
@@ -2180,7 +2682,11 @@ class Llama:
             raise RuntimeError(f'Llama.save_state: failed to save state')
 
     def load_state(self, file_path: str) -> None:
-        """Load a previously saved context state from a file"""
+        """Load a previously saved context state from a file.
+
+        NOTE: session files are versioned, and the version number was bumped since the last
+        easy-llama release (`LLAMA_SESSION_VERSION == 11` in this build). Sessions written by
+        an older easy-llama will not load; re-save them."""
         if self.vocab_only:
             raise RuntimeError('Llama.load_state: this instance is vocab-only')
 
@@ -2227,8 +2733,13 @@ class Llama:
             raise RuntimeError(f'Llama.load_state: failed to load state')
 
     def reset(self) -> None:
-        """Reset the position of the model and clear the memory"""
+        """Reset the position of the model and clear the memory.
+
+        Also resets the default sampler chain: its internal state (penalties, DRY, etc.)
+        would otherwise remember tokens that are no longer in the context."""
         if not self.vocab_only:
             self.memory_clear()
             self.pos = 0
             self.context_tokens = []
+            if hasattr(self, '_default_sampler_params'):
+                self._default_sampler_params.reset()
