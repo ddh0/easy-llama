@@ -6,4 +6,5 @@ __pycache__
 *.egg-info/
 build/
 dist/
+PROJECT.md
 HANDOFF.md
