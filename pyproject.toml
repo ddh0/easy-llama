@@ -23,12 +23,13 @@ classifiers = [
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12"
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15"
 ]
 dependencies = [
     "numpy",
-    "fastapi",
-    "uvicorn",
     "jinja2",
     "tqdm"
 ]
@@ -37,18 +38,8 @@ dependencies = [
 Homepage = "https://github.com/ddh0/easy-llama"
 
 [tool.setuptools]
-packages = ["easy_llama", "easy_llama.webui"]
+packages = ["easy_llama"]
 include-package-data = true
 
 [tool.setuptools.dynamic]
 version = {attr = "easy_llama.__version__"}
-
-[tool.setuptools.package-data]
-"easy_llama.webui" = [
-    "*.ico",
-    "*.png",
-    "*.html",
-    "*.css",
-    "*.js",
-    "*.webmanifest",
-]

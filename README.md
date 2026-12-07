@@ -21,12 +21,6 @@ This repository provides **easy-llama**, a Python package which serves as a wrap
 
 ---
 
-### ⚠️ Out of date!
-
-I have not updated this project in some time - I have been working directly on and with llama.cpp instead. While I won't completely abandon this project, it may not be maintained for the forseeable future. If you are interested in contributing, feel free to open a PR or an issue, and feel free to ping me @ddh0.
-
----
-
 ## Quick links
 
 1. [Prerequisites](#prerequisites)
@@ -38,7 +32,7 @@ I have not updated this project in some time - I have been working directly on a
 
 ## Prerequisites
 
-To use easy-llama, you will need Python (any version 3.9 – 3.12[^1]) and a compiled `libllama` shared library file.
+To use easy-llama, you will need Python (any version 3.9 – 3.15) and a compiled `libllama` shared library file.
 
 To compile the shared library:
 1. Clone the llama.cpp repo:
@@ -179,8 +173,7 @@ MyLlama = ez.Llama('Qwen3-4B-Q8_0.gguf')
 # create a conversation thread with the loaded model
 MyThread = ez.Thread(
 	MyLlama,
-	sampler_preset=ez.SamplerPresets.Qwen3NoThinking,
-  context={"enable_thinking": False} # optional: disable thinking for Qwen3
+	chat_template_kwargs={"enable_thinking": False} # optional: disable thinking for Qwen3
 )
 
 # add system prompt
@@ -238,5 +231,3 @@ MyLlama.benchmark()
 ## License
 
 **[MIT](LICENSE)**
-
-[^1]: Python 3.13 might work, but is currently untested.

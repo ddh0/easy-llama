@@ -2,3 +2,8 @@
 .venv
 venv
 .vscode
+__pycache__
+*.egg-info/
+build/
+dist/
+HANDOFF.md

@@ -12,7 +12,7 @@ on-device language models (LLMs) into their applications.
 
 # package version (pyproject.toml reads from here)
 
-__version__ = '0.2.14'
+__version__ = '0.3.0'
 
 # submodules
 
@@ -25,6 +25,6 @@ from . import utils
 # shorthands, so you can do `ez.Llama` instead of `ez.llama.Llama`, etc.
 
 from .utils    import get_verbose, set_verbose, get_debug, set_debug
-from .sampling import SamplerParams
+from .sampling import SamplerParams, SamplerPreset
 from .thread   import Thread, Role
 from .llama    import Llama

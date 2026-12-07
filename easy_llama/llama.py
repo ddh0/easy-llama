@@ -4,6 +4,8 @@
 
 """This file provides a high-level Python interface to LLAMA_API ("libllama")."""
 
+from __future__ import annotations
+
 import re
 import os
 import sys
@@ -2545,33 +2547,10 @@ class Llama:
         if self.vocab_only:
             raise RuntimeError('Llama.sampler_params_from_preset: this instance is vocab-only')
 
-        return SamplerParams(
-            llama                 = self,
-            seed                  = sampler_preset.seed,
-            top_k                 = sampler_preset.top_k,
-            top_p                 = sampler_preset.top_p,
-            min_p                 = sampler_preset.min_p,
-            xtc_probability       = sampler_preset.xtc_probability,
-            xtc_threshold         = sampler_preset.xtc_threshold,
-            typical_p             = sampler_preset.typical_p,
-            temp                  = sampler_preset.temp,
-            dynatemp_delta        = sampler_preset.dynatemp_delta,
-            dynatemp_exponent     = sampler_preset.dynatemp_exponent,
-            penalty_last_n        = sampler_preset.penalty_last_n,
-            penalty_repeat        = sampler_preset.penalty_repeat,
-            penalty_freq          = sampler_preset.penalty_freq,
-            penalty_present       = sampler_preset.penalty_present,
-            dry_multiplier        = sampler_preset.dry_multiplier,
-            dry_base              = sampler_preset.dry_base,
-            dry_allowed_length    = sampler_preset.dry_allowed_length,
-            dry_penalty_last_n    = sampler_preset.dry_penalty_last_n,
-            mirostat              = sampler_preset.mirostat,
-            top_n_sigma           = sampler_preset.top_n_sigma,
-            mirostat_tau          = sampler_preset.mirostat_tau,
-            mirostat_eta          = sampler_preset.mirostat_eta,
-            dry_sequence_breakers = sampler_preset.dry_sequence_breakers,
-            logit_bias            = sampler_preset.logit_bias
-        )
+        # delegate to SamplerPreset.to_params so every preset field (including mirostat_m,
+        # adaptive_p_*, grammar_*, respect_suppress_tokens) is forwarded; a hand-written
+        # field list here once drifted out of sync with SamplerPreset._PARAMS
+        return sampler_preset.to_params(self)
 
     def sample(self, sampler_params: Optional[SamplerParams] = None) -> int:
         """Sample a token using the current context

@@ -4,6 +4,8 @@
 
 """Submodule containing convenience functions used throughout easy_llama"""
 
+from __future__ import annotations
+
 from . import __version__
 
 import os

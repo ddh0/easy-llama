@@ -22,7 +22,7 @@ This file was last updated to match `llama.cpp/include/llama.h` as of this commi
     - commit timestamp: `{_TARGET_LLAMACPP_TIME}`
 
 This file's status with respect to the above commit is:
-    - Synchronized (pending testing)
+    - Synchronized (tested)
 
 Helpful references:
     - `libllama` API changelog:
