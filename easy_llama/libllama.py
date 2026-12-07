@@ -6,10 +6,10 @@
 # -------------------------------------------------------------------------------------------------
 #
 # llama.cpp commit OID
-_TARGET_LLAMACPP_COMMIT = "986cb96a8dd01c2242f200d049fe7fd4445fd723"
+_TARGET_LLAMACPP_COMMIT = "5c28615b8266246ce5859320fad5ca622682e4aa"
 #
 # git timestamp of the above commit
-_TARGET_LLAMACPP_TIME   = "Fri Dec 5 22:27:44 2026 +0100"
+_TARGET_LLAMACPP_TIME   = "Mon Dec  7 22:12:01 2026 +0200"
 #
 # -------------------------------------------------------------------------------------------------
 
