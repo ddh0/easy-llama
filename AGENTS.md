@@ -2,6 +2,8 @@
 
 `easy_llama` is a ctypes wrapper over the llama.cpp C API (`libllama`). it tracks a specific llama.cpp commit; the job below keeps it in sync. this file describes the workflow we use, it does not override the user or the harness.
 
+these are environment-independent instructions. a gitignored `PROJECT.md` in the repo root, if present, holds private per-environment information (local paths, toolchain locations, release state, environment-specific gotchas); check for it and prefer its concrete values where they apply.
+
 
 ## updating the bindings to a new llama.cpp commit
 
@@ -18,17 +20,19 @@
 
 ## verifying struct layouts
 
-do not eyeball ctypes field order; a size collision can hide a reordering which leads to a nasty crash for end-users. compile a small C program against `llama.cpp/include` and `~/llama.cpp/ggml/include` that prints `sizeof` for each mirrored struct and `offsetof` for each field, then compare against the python struct definitions. all sizes and offsets must match exactly.
+do not eyeball ctypes field order; a size collision can hide a reordering which leads to a nasty crash for end-users. compile a small C program against `<llama.cpp>/include` and `<llama.cpp>/ggml/include` (note: the headers declare bare `struct X` tags with no typedefs, so use `struct` in sizeof/offsetof) that prints `sizeof` for each mirrored struct and `offsetof` for each field, then compare against the python struct definitions. all sizes and offsets must match exactly.
 
-also confirm every newly wrapped symbol actually exists in the built dylib, e.g. `nm -gU ~/llama.cpp/build/bin/libllama.dylib | grep llama_<name>`.
+also confirm every newly wrapped symbol actually exists in the built shared library, e.g. `nm -gU <path>/libllama.dylib | grep llama_<name>` on macOS (note: macOS `nm` prefixes C symbols with `_`; on Linux use `nm -D` or `objdump -T`).
 
 ## testing after an update
 
 example minimal smoke test:
 
+substitute a GGUF model path from the user's local setup (see PROJECT.md if present).
+
 ```python
 import easy_llama as ez
-llama = ez.Llama(path_model='~/gguf/MiMo-V2.6-Distill-Qwen-9B-Q8_0.gguf', n_ctx=1024, n_gpu_layers=-1, verbose=False)
+llama = ez.Llama(path_model='<path-to-model>.gguf', n_ctx=1024, n_gpu_layers=-1, verbose=False)
 toks = llama.tokenize(b'The quick brown fox', add_special=True, parse_special=False)
 out = llama.generate(toks, n_predict=12, stop_tokens=[], sampler_preset=ez.sampling.SamplerPreset(temp=0.8, seed=42))
 print(llama.detokenize(out, special=False))
