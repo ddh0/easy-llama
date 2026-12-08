@@ -120,6 +120,10 @@ Once the package is installed and the `LIBLLAMA` environment variable is set, yo
 - [Qwen3-4B-Q8_0.gguf](https://huggingface.co/ddh0/Qwen3-4B/resolve/main/Qwen3-4B-Q8_0.gguf) (instruct-tuned model for chat)
 - [Qwen3-4B-Base-Q8_0.gguf](https://huggingface.co/ddh0/Qwen3-4B/resolve/main/Qwen3-4B-Base-Q8_0.gguf) (pre-trained base model for text completion)
 
+Rough VRAM for Qwen3 4B at the default Q4_K_M / 8K setting (the example files above are Q8_0, so they use more memory):
+
+[![VRAM](https://quantized.uk/api/badge.svg?model=qwen3-4b)](https://quantized.uk/quant-hub/qwen3-4b/)
+
 ### Evaluate a single token
 
 This is a super simple test to ensure that the model is working on the most basic level. It loads the model, evaluates a single token of input (`0`), and prints the raw logits for the inferred next token.
